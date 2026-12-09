@@ -16,6 +16,7 @@ from .const import (
     ATTR_CONTAINER_ID,
     ATTR_DESCRIPTION,
     ATTR_DOWNLOAD_ONLY,
+    ATTR_INSTALL_TIMEOUT,
     ATTR_LANG,
     ATTR_LIMIT,
     ATTR_LOCK,
@@ -45,6 +46,13 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _snapshot_consistency(snapshot: dict) -> str | None:
+    """Map the VMM cw_type flag to a readability label."""
+    if "cw_type" not in snapshot or snapshot.get("cw_type") is None:
+        return None
+    return "filesystem_consistent" if snapshot.get("cw_type") else "crash_consistent"
 
 
 def _package_instance(config: dict):
@@ -139,6 +147,77 @@ def _list_packages_sync(
     return {"packages": result, "count": len(result)}
 
 
+def _installed_package(pkg, package_id: str) -> dict:
+    """Blocking: read one package row from the installed list."""
+    response = pkg.list_installed(
+        additional=["available_operation", "status", "autoupdate", "install_type"]
+    )
+    packages = (response.get("data") or {}).get("packages") or []
+    return next((p for p in packages if p.get("id") == package_id), {})
+
+
+def _wait_for_package_install(
+    pkg, package_id: str, expected_version: str, task_id: str, timeout: int
+) -> dict:
+    """Blocking: wait for the installed version to change.
+
+    DSM runs the install asynchronously. The task status can stay
+    ``installing`` after the package is already upgraded, so the installed
+    version is the source of truth.
+    """
+    deadline = time.monotonic() + max(0, timeout)
+    started = time.monotonic()
+    saw_progress = False
+    last_status: dict = {}
+    while time.monotonic() <= deadline:
+        try:
+            package = _installed_package(pkg, package_id)
+        except Exception as exc:
+            return {
+                "installed": False,
+                "in_progress": True,
+                "error": str(exc),
+            }
+        if package.get("version") == expected_version:
+            return {
+                "installed": True,
+                "in_progress": False,
+                "installed_version": package.get("version"),
+                "status": (package.get("additional") or {}).get("status"),
+            }
+        try:
+            last_status = pkg.get_dowload_package_status(task_id)
+        except Exception:
+            last_status = {}
+        data = last_status.get("data") or {}
+        if data.get("installing") or data.get("status") in (
+            "upgrading",
+            "installing",
+        ):
+            saw_progress = True
+        if data.get("status") in ("failed", "error"):
+            return {
+                "installed": False,
+                "in_progress": False,
+                "error": data.get("status_description") or data.get("status"),
+                "status": data,
+            }
+        if not saw_progress and time.monotonic() - started > 30:
+            return {
+                "installed": False,
+                "in_progress": False,
+                "error": "DSM did not start the install.",
+                "status": data,
+            }
+        time.sleep(5)
+    return {
+        "installed": False,
+        "in_progress": True,
+        "error": f"Install did not finish within {timeout} seconds.",
+        "status": last_status.get("data") or {},
+    }
+
+
 def _check_dsm_update_sync(config: dict) -> dict:
     """Blocking: ask the DSM update server whether a new firmware exists."""
     response = _sysinfo_instance(config).upgrade_server_check()
@@ -175,6 +254,19 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 return data.config
         return None
 
+    def _package_error(
+        package_id: str, exc: Exception, **extra
+    ) -> dict:
+        """Build a failed package result from a DSM exception."""
+        result = {
+            "success": False,
+            "package_id": package_id,
+            "error": str(exc),
+            "error_code": getattr(exc, "error_code", None),
+        }
+        result.update(extra)
+        return result
+
     def _log_package_result(package_id: str, result: dict) -> dict:
         """Log a package update result and return it unchanged."""
         if result.get("success"):
@@ -183,9 +275,20 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 "already up to date" if result.get("up_to_date") else result.get("version"),
             )
         else:
-            _LOGGER.error(
-                "Package update failed for %s: %s", package_id, result.get("error")
-            )
+            error_code = result.get("error_code")
+            if error_code is None:
+                _LOGGER.error(
+                    "Package update failed for %s: %s",
+                    package_id,
+                    result.get("error"),
+                )
+            else:
+                _LOGGER.error(
+                    "Package update failed for %s (code %s): %s",
+                    package_id,
+                    error_code,
+                    result.get("error"),
+                )
         return result
 
     def _log_dsm_download_result(result: dict) -> dict:
@@ -366,6 +469,12 @@ async def async_register_services(hass: HomeAssistant) -> None:
             timeout = int(call.data.get(ATTR_TIMEOUT, 300))
         except (TypeError, ValueError):
             timeout = 300
+        try:
+            install_timeout = int(call.data.get(ATTR_INSTALL_TIMEOUT, 900))
+        except (TypeError, ValueError):
+            install_timeout = 900
+        if install_timeout < 0:
+            install_timeout = 0
 
         def _prepare():
             """Blocking: inspect the package and start the download."""
@@ -425,15 +534,25 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 "task_id": task_id,
                 "version": entry.get("version"),
                 "current_version": current.get("version"),
+                # The upgrade endpoint needs the same flags as a fresh install:
+                # force it, and only enforce the signature for Synology packages.
+                "check_codesign": entry.get("source") == "syno",
             }
 
-        pkg, prepared = await hass.async_add_executor_job(_prepare)
+        try:
+            pkg, prepared = await hass.async_add_executor_job(_prepare)
+        except Exception as exc:
+            return _log_package_result(
+                package_id,
+                _package_error(package_id, exc, stage="prepare"),
+            )
         if not prepared.get("started"):
             return _log_package_result(package_id, prepared)
 
         task_id = prepared["task_id"]
         version = prepared["version"]
         current_version = prepared["current_version"]
+        check_codesign = prepared.get("check_codesign", False)
 
         def _poll():
             """Blocking: read the download status once."""
@@ -442,7 +561,15 @@ async def async_register_services(hass: HomeAssistant) -> None:
         deadline = time.monotonic() + timeout
         status = {}
         while time.monotonic() < deadline:
-            status = await hass.async_add_executor_job(_poll)
+            try:
+                status = await hass.async_add_executor_job(_poll)
+            except Exception as exc:
+                return _log_package_result(
+                    package_id,
+                    _package_error(
+                        package_id, exc, task_id=task_id, stage="poll"
+                    ),
+                )
             data = status.get("data") or {}
             if data.get("finished"):
                 break
@@ -476,28 +603,130 @@ async def async_register_services(hass: HomeAssistant) -> None:
 
         def _finish():
             """Blocking: verify the download and start the install."""
-            check = pkg.check_installation_from_download(task_id)
+            try:
+                check = pkg.check_installation_from_download(task_id)
+            except Exception as exc:
+                return _package_error(
+                    package_id, exc, task_id=task_id, stage="check"
+                )
             if not check.get("success", False):
                 return {
                     "success": False,
                     "package_id": package_id,
                     "task_id": task_id,
+                    "stage": "check",
                     "error": "The downloaded file could not be verified.",
                     "details": check,
                 }
-            upgrade = pkg.upgrade_package(task_id)
-            return {
-                "success": bool(upgrade.get("success", False)),
-                "package_id": package_id,
-                "version": version,
-                "previous_version": current_version,
-                "task_id": task_id,
-                "downloaded": True,
-                "installed": bool(upgrade.get("success", False)),
-                "details": upgrade,
-            }
+            def _wait() -> dict:
+                if install_timeout <= 0:
+                    return {"installed": False, "in_progress": True}
+                return _wait_for_package_install(
+                    pkg, package_id, version, task_id, install_timeout
+                )
 
-        result = await hass.async_add_executor_job(_finish)
+            def _result(
+                installed: bool,
+                in_progress: bool,
+                installed_version: str | None,
+                error: str | None = None,
+                details=None,
+            ) -> dict:
+                return {
+                    "success": installed or in_progress,
+                    "package_id": package_id,
+                    "version": version,
+                    "previous_version": current_version,
+                    "installed_version": installed_version,
+                    "task_id": task_id,
+                    "stage": "upgrade",
+                    "downloaded": True,
+                    "installed": installed,
+                    "in_progress": in_progress,
+                    "error": error,
+                    "details": details,
+                }
+
+            try:
+                upgrade = pkg.upgrade_package(
+                    task_id, check_codesign=check_codesign, force=True
+                )
+            except Exception as exc:
+                # A busy error is reported when the upgrade endpoint is already
+                # working on the install. The install can still be running, so
+                # check the installed version before returning the error.
+                wait = _wait()
+                if wait.get("installed"):
+                    return _result(
+                        True,
+                        False,
+                        wait.get("installed_version"),
+                        details=wait.get("status"),
+                    )
+                if wait.get("in_progress"):
+                    return _result(
+                        False,
+                        True,
+                        current_version,
+                        error=wait.get("error") or str(exc),
+                        details=wait.get("status"),
+                    )
+                return _package_error(
+                    package_id,
+                    exc,
+                    task_id=task_id,
+                    stage="upgrade",
+                    details=wait.get("status"),
+                )
+
+            if not upgrade.get("success", False):
+                wait = _wait()
+                if wait.get("installed"):
+                    return _result(
+                        True,
+                        False,
+                        wait.get("installed_version"),
+                        details=upgrade,
+                    )
+                if wait.get("in_progress"):
+                    return _result(
+                        False,
+                        True,
+                        current_version,
+                        error=wait.get("error"),
+                        details=upgrade,
+                    )
+                return _result(
+                    False,
+                    False,
+                    current_version,
+                    error="DSM refused the package upgrade.",
+                    details=upgrade,
+                )
+
+            wait = _wait()
+            if wait.get("installed"):
+                return _result(
+                    True,
+                    False,
+                    wait.get("installed_version"),
+                    details=upgrade,
+                )
+            return _result(
+                False,
+                bool(wait.get("in_progress")),
+                current_version,
+                error=wait.get("error"),
+                details=upgrade,
+            )
+
+        try:
+            result = await hass.async_add_executor_job(_finish)
+        except Exception as exc:
+            return _log_package_result(
+                package_id,
+                _package_error(package_id, exc, task_id=task_id, stage="finish"),
+            )
         return _log_package_result(package_id, result)
 
     async def download_dsm_update(call: ServiceCall):
@@ -742,43 +971,91 @@ async def async_register_services(hass: HomeAssistant) -> None:
         """Instantiate Virtualization for the given NAS config."""
         from synology_api.virtualization import Virtualization
 
-        return Virtualization(
-            config["host"], config["port"],
-            config["username"], config["password"],
-            secure=config.get("use_ssl", True),
-            cert_verify=config.get("verify_ssl", False),
-            dsm_version=config.get("dsm_version", 7),
-        )
+        try:
+            return Virtualization(
+                config["host"], config["port"],
+                config["username"], config["password"],
+                secure=config.get("use_ssl", True),
+                cert_verify=config.get("verify_ssl", False),
+                dsm_version=config.get("dsm_version", 7),
+            )
+        except KeyError as exc:
+            raise RuntimeError(
+                "Virtual Machine Manager is not available on this NAS"
+            ) from exc
+
+    def _vm_guests(config: dict):
+        """Return the Virtualization client and its guest list."""
+        virt = _vm_instance(config)
+        try:
+            info = virt.get_vm_operation()
+        except KeyError as exc:
+            raise RuntimeError(
+                "Virtual Machine Manager is not available on this NAS"
+            ) from exc
+        return virt, (info.get("data") or {}).get("guests", [])
 
     def _vm_client(config: dict, vm_name: str):
         """Instantiate Virtualization and resolve vm_name to its guest_id."""
-        virt = _vm_instance(config)
-        info = virt.get_vm_operation()
-        for guest in (info.get("data") or {}).get("guests", []):
+        virt, guests = _vm_guests(config)
+        for guest in guests:
             if guest.get("guest_name") == vm_name:
                 return virt, guest.get("guest_id")
         return virt, None
 
     async def create_vm_snapshot(call: ServiceCall):
-        """Create a snapshot of a virtual machine."""
+        """Start a snapshot of a virtual machine and return its task id."""
         config = _get_nas_config()
         if not config:
             _LOGGER.error("No NAS config found")
-            return
+            return {"success": False, "error": "No NAS config found"}
 
         vm_name = call.data.get(ATTR_VM_NAME)
         desc = call.data.get(ATTR_DESCRIPTION, "HA auto-snapshot")
         lock = bool(call.data.get(ATTR_LOCK, False))
 
         def _run():
-            virt, guest_id = _vm_client(config, vm_name)
-            if not guest_id:
-                _LOGGER.error("VM not found: %s", vm_name)
-                return
-            virt.create_snapshot(guest_id, desc, is_user_locked=lock)
+            try:
+                virt, guest_id = _vm_client(config, vm_name)
+                if not guest_id:
+                    return {"success": False, "error": f"VM not found: {vm_name}"}
+                result = virt.create_snapshot(guest_id, desc, is_user_locked=lock)
+                if not isinstance(result, dict):
+                    return {"success": False, "error": str(result)}
+                data = result.get("data")
+                if not isinstance(data, dict):
+                    data = {}
+                return {
+                    "success": bool(result.get("success", True)),
+                    "task_id": (
+                        data.get("task_id")
+                        or data.get("taskid")
+                        or result.get("task_id")
+                        or result.get("taskid")
+                    ),
+                    "details": result,
+                }
+            except Exception as exc:
+                return {
+                    "success": False,
+                    "error": str(exc),
+                    "error_code": getattr(exc, "error_code", None),
+                }
 
-        await hass.async_add_executor_job(_run)
-        _LOGGER.info("VM snapshot created for %s: %s (locked=%s)", vm_name, desc, lock)
+        result = await hass.async_add_executor_job(_run)
+        if result.get("success"):
+            _LOGGER.info(
+                "VM snapshot task started for %s: %s (locked=%s, task=%s)",
+                vm_name,
+                desc,
+                lock,
+                result.get("task_id"),
+            )
+        else:
+            _LOGGER.error(
+                "VM snapshot failed for %s: %s", vm_name, result.get("error")
+            )
+        return result
 
     async def delete_vm_snapshot(call: ServiceCall):
         """Delete a snapshot of a virtual machine."""
@@ -818,7 +1095,11 @@ async def async_register_services(hass: HomeAssistant) -> None:
             snapshots = virt.get_snapshot_list(guest_id)
             return (snapshots.get("data") or {}).get("gsnaps", [])
 
-        snaps = await hass.async_add_executor_job(_run)
+        try:
+            snaps = await hass.async_add_executor_job(_run)
+        except Exception as exc:
+            _LOGGER.error("VM snapshot list failed: %s", exc)
+            return {"snapshots": [], "error": str(exc)}
         # Newest first, matching the VMM UI order.
         snaps = list(reversed(snaps))
         if isinstance(limit, int) and limit > 0:
@@ -830,6 +1111,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 "time": s.get("gsnap_time_str"),
                 "is_user_locked": bool(s.get("is_user_locked", False)),
                 "status": s.get("status"),
+                "consistency": _snapshot_consistency(s),
             }
             for s in snaps
         ]
@@ -871,11 +1153,14 @@ async def async_register_services(hass: HomeAssistant) -> None:
         vm_name = call.data.get(ATTR_VM_NAME)
 
         def _run():
-            virt = _vm_instance(config)
-            info = virt.get_vm_operation()
-            return (info.get("data") or {}).get("guests", [])
+            _virt, guests = _vm_guests(config)
+            return guests
 
-        guests = await hass.async_add_executor_job(_run)
+        try:
+            guests = await hass.async_add_executor_job(_run)
+        except Exception as exc:
+            _LOGGER.error("VM list failed: %s", exc)
+            return {"vms": [], "error": str(exc)}
         result = [
             {
                 "guest_id": g.get("guest_id"),
@@ -901,7 +1186,10 @@ async def async_register_services(hass: HomeAssistant) -> None:
     hass.services.async_register(DOMAIN, SERVICE_RESTART_CONTAINER, restart_container)
     hass.services.async_register(DOMAIN, SERVICE_UPDATE_CONTAINER, update_container)
     hass.services.async_register(DOMAIN, SERVICE_RUN_SECURITY_SCAN, run_security_scan)
-    hass.services.async_register(DOMAIN, SERVICE_CREATE_VM_SNAPSHOT, create_vm_snapshot)
+    hass.services.async_register(
+        DOMAIN, SERVICE_CREATE_VM_SNAPSHOT, create_vm_snapshot,
+        supports_response=SupportsResponse.OPTIONAL,
+    )
     hass.services.async_register(DOMAIN, SERVICE_DELETE_VM_SNAPSHOT, delete_vm_snapshot)
     hass.services.async_register(
         DOMAIN, SERVICE_LIST_VM_SNAPSHOTS, list_vm_snapshots,

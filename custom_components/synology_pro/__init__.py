@@ -17,9 +17,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # platform (sensor, binary_sensor, switch) can read from it.
     config = entry.data
     scan_interval = config.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
-    coordinator = SynologyDynamicCoordinator(hass, config, scan_interval)
+    coordinator = SynologyDynamicCoordinator(
+        hass, config, scan_interval, entry_id=entry.entry_id
+    )
     await coordinator.async_config_entry_first_refresh()
     hass.data[DOMAIN][entry.entry_id] = coordinator
+
+    # Probe deferred modules after the first refresh, so a slow API
+    # cannot block the config entry setup.
+    entry.async_create_background_task(
+        hass,
+        coordinator.async_probe_deferred(),
+        "synology_pro_deferred_probe",
+    )
 
     # Forward entry setups — coordinator is already in hass.data
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)

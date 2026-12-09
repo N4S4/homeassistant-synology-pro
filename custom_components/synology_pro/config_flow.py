@@ -8,12 +8,14 @@ from homeassistant import config_entries
 from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_PORT, CONF_USERNAME
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
+from homeassistant.helpers import config_validation as cv
 
 from synology_api.exceptions import LoginError
 
 from .const import (
     CONF_ALLOW_DSM_INSTALL,
     CONF_DEVICE_ID,
+    CONF_DISABLED_MODULES,
     CONF_DSM_VERSION,
     CONF_OTP_CODE,
     CONF_SCAN_INTERVAL,
@@ -290,6 +292,9 @@ class SynologyProOptionsFlow(config_entries.OptionsFlow):
         """Allow or deny DSM installs started from the update entity."""
         if user_input is not None:
             return self.async_create_entry(title="", data=user_input)
+
+        from .coordinator import API_DISCOVERY
+
         return self.async_show_form(
             step_id="init",
             data_schema=vol.Schema(
@@ -300,6 +305,12 @@ class SynologyProOptionsFlow(config_entries.OptionsFlow):
                             CONF_ALLOW_DSM_INSTALL, False
                         ),
                     ): bool,
+                    vol.Optional(
+                        CONF_DISABLED_MODULES,
+                        default=self.config_entry.options.get(
+                            CONF_DISABLED_MODULES, []
+                        ),
+                    ): cv.multi_select({name: name for name in API_DISCOVERY}),
                 }
             ),
         )

@@ -9,7 +9,7 @@ from typing import Any
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
-from .const import DOMAIN
+from .const import CONF_DISABLED_MODULES, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -237,6 +237,9 @@ API_DISCOVERY = {
     },
 }
 
+# Modules probed after the first refresh so a slow API cannot block setup.
+DEFERRED_MODULES: set[str] = {"drive_admin_console"}
+
 
 def _extract_containers(result: dict) -> list:
     """Normalize docker_api.containers() output into a list of container dicts.
@@ -343,7 +346,13 @@ def _flatten_dict(d: dict, prefix: str = "") -> dict[str, Any]:
 class SynologyDynamicCoordinator(DataUpdateCoordinator):
     """Coordinator that dynamically probes all available NAS APIs."""
 
-    def __init__(self, hass: HomeAssistant, config: dict, scan_interval: int):
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        config: dict,
+        scan_interval: int,
+        entry_id: str | None = None,
+    ):
         """Initialize."""
         super().__init__(
             hass,
@@ -352,6 +361,11 @@ class SynologyDynamicCoordinator(DataUpdateCoordinator):
             update_interval=timedelta(seconds=scan_interval),
         )
         self.config = config
+        self.entry_id = entry_id
+        self._absent_modules: set[str] = set()
+        self._method_failures: dict[tuple[str, str], int] = {}
+        self._skipped_methods: set[tuple[str, str]] = set()
+        self._deferred_done = False
 
     async def _async_update_data(self) -> dict:
         """Probe all configured API methods (blocking, runs in HA's executor)."""
@@ -367,7 +381,25 @@ class SynologyDynamicCoordinator(DataUpdateCoordinator):
         data: dict[str, Any] = {}
         sensors: dict[str, Any] = {}
 
+        entry = (
+            self.hass.config_entries.async_get_entry(self.entry_id)
+            if self.entry_id
+            else None
+        )
+        configured_disabled = (
+            entry.options.get(CONF_DISABLED_MODULES, []) if entry else []
+        )
+        if not isinstance(configured_disabled, (list, tuple, set)):
+            configured_disabled = []
+        disabled_modules = set(configured_disabled)
+
         for module_name, cfg in API_DISCOVERY.items():
+            if (
+                module_name in DEFERRED_MODULES
+                or module_name in disabled_modules
+                or module_name in self._absent_modules
+            ):
+                continue
             mod_sensors, containers, cameras = self._probe_module(module_name, cfg)
             sensors.update(mod_sensors)
             if containers is not None:
@@ -377,6 +409,41 @@ class SynologyDynamicCoordinator(DataUpdateCoordinator):
 
         data["sensors"] = sensors
         return data
+
+    async def async_probe_deferred(self) -> None:
+        """Probe modules deferred from the first refresh, in the background.
+
+        The main refresh returns without these modules, so a slow API cannot
+        block the config entry setup. When the probe completes, the merged
+        data is published and the platforms add the new entities.
+        """
+        if self._deferred_done:
+            return
+        data = dict(self.data or {})
+        sensors = dict(data.get("sensors", {}))
+        for module_name in DEFERRED_MODULES:
+            if module_name in self._absent_modules:
+                continue
+            cfg = API_DISCOVERY.get(module_name)
+            if not cfg:
+                continue
+            try:
+                mod_sensors, containers, cameras = (
+                    await self.hass.async_add_executor_job(
+                        self._probe_module, module_name, cfg
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("Deferred module %s failed: %s", module_name, exc)
+                continue
+            sensors.update(mod_sensors)
+            if containers is not None:
+                data["containers"] = containers
+            if cameras is not None:
+                data["cameras"] = cameras
+        data["sensors"] = sensors
+        self._deferred_done = True
+        self.async_set_updated_data(data)
 
     def _probe_module(self, module_name: str, cfg: dict):
         """Probe a single module (blocking); return (sensors, containers, cameras)."""
@@ -399,10 +466,16 @@ class SynologyDynamicCoordinator(DataUpdateCoordinator):
                 device_id=config.get("device_id"),
             )
         except Exception as e:
-            _LOGGER.debug("Module %s unavailable: %s", module_name, e)
+            if getattr(e, "error_code", None) == 102:
+                self._mark_module_absent(module_name)
+            else:
+                _LOGGER.debug("Module %s unavailable: %s", module_name, e)
             return sensors, containers, cameras
 
         for method_name in methods:
+            failed_method = (module_name, method_name)
+            if failed_method in self._skipped_methods:
+                continue
             try:
                 fn = getattr(api, method_name, None)
                 if fn is None:
@@ -419,6 +492,8 @@ class SynologyDynamicCoordinator(DataUpdateCoordinator):
                     result = fn()  # Will raise TypeError, caught below
                 else:
                     result = fn()
+
+                self._method_failures.pop(failed_method, None)
 
                 if module_name == "docker_api" and method_name == "containers":
                     containers = _extract_containers(result)
@@ -456,15 +531,40 @@ class SynologyDynamicCoordinator(DataUpdateCoordinator):
                     }
 
             except Exception as e:
-                _LOGGER.debug(
-                    "Method %s.%s() failed: %s", module_name, method_name, e
-                )
+                if getattr(e, "error_code", None) == 102:
+                    self._mark_module_absent(module_name)
+                    break
+                failures = self._method_failures.get(failed_method, 0) + 1
+                self._method_failures[failed_method] = failures
+                if failures >= 2:
+                    if failed_method not in self._skipped_methods:
+                        self._skipped_methods.add(failed_method)
+                        _LOGGER.info(
+                            "Method %s.%s() failed twice, skipping it until reload: %s",
+                            module_name,
+                            method_name,
+                            e,
+                        )
+                else:
+                    _LOGGER.debug(
+                        "Method %s.%s() failed: %s", module_name, method_name, e
+                    )
 
         # ── Per-camera probing (Surveillance Station) ──
         if module_name == "surveillancestation" and cameras:
             self._probe_cameras(api, cameras, sensors)
 
         return sensors, containers, cameras
+
+    def _mark_module_absent(self, module_name: str) -> None:
+        """Record a module that DSM reports as missing, log it once."""
+        if module_name not in self._absent_modules:
+            self._absent_modules.add(module_name)
+            _LOGGER.info(
+                "Module %s is not available on this NAS (error 102), "
+                "skipping it until reload",
+                module_name,
+            )
 
     def _probe_cameras(self, api, cameras: list, sensors: dict[str, Any]) -> None:
         """Iterate cameras and query per-camera APIs using cameraId.

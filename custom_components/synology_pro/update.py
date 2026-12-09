@@ -1,8 +1,10 @@
 """Update platform for Synology Pro: DSM firmware and Package Center updates."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
+import time
 from datetime import timedelta
 
 from homeassistant.components.update import UpdateEntity, UpdateEntityFeature
@@ -11,7 +13,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
-from .const import CONF_ALLOW_DSM_INSTALL, DOMAIN
+from .const import ATTR_INSTALL_TIMEOUT, CONF_ALLOW_DSM_INSTALL, DOMAIN
 from .services import (
     SERVICE_DOWNLOAD_DSM_UPDATE,
     SERVICE_INSTALL_DSM_UPDATE,
@@ -22,7 +24,7 @@ from .services import (
 
 _LOGGER = logging.getLogger(__name__)
 
-UPDATE_INTERVAL = timedelta(hours=6)
+UPDATE_INTERVAL = timedelta(hours=1)
 
 
 class SynologyUpdatesCoordinator(DataUpdateCoordinator):
@@ -240,14 +242,48 @@ class SynologyPackageUpdateEntity(UpdateEntity):
             result = await self.hass.services.async_call(
                 DOMAIN,
                 SERVICE_UPDATE_PACKAGE,
-                {"package_id": self._package_id},
+                {
+                    "package_id": self._package_id,
+                    ATTR_INSTALL_TIMEOUT: 900,
+                },
                 blocking=True,
                 return_response=True,
             )
-            if not isinstance(result, dict) or not result.get("success"):
-                error = (result or {}).get("error", "unknown error")
-                raise HomeAssistantError(f"Package update failed: {error}")
+        except Exception:
+            self._attr_in_progress = False
+            self.async_write_ha_state()
+            raise
+        if not isinstance(result, dict):
+            self._attr_in_progress = False
+            self.async_write_ha_state()
+            raise HomeAssistantError("Package update returned no response.")
+        if result.get("in_progress"):
+            self.hass.async_create_task(self._async_poll_install())
+            return
+        if not result.get("success"):
+            self._attr_in_progress = False
+            self.async_write_ha_state()
+            error = result.get("error", "unknown error")
+            raise HomeAssistantError(f"Package update failed: {error}")
+        self._attr_in_progress = False
+        self.async_write_ha_state()
+        await self.coordinator.async_request_refresh()
+
+    async def _async_poll_install(self) -> None:
+        """Poll the package version until the asynchronous install lands."""
+        deadline = time.monotonic() + 3600
+        try:
+            while time.monotonic() < deadline:
+                await asyncio.sleep(30)
+                await self.coordinator.async_request_refresh()
+                package = self._package
+                if not package:
+                    break
+                latest = package.get("latest_version")
+                if not latest or package.get("version") == latest:
+                    break
+                if package.get("status") in ("failed", "error"):
+                    break
         finally:
             self._attr_in_progress = False
             self.async_write_ha_state()
-        await self.coordinator.async_request_refresh()

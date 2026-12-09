@@ -55,7 +55,8 @@
         "title": "Synology Pro options",
         "description": "DSM installs started from the update panel download the firmware and reboot the NAS.",
         "data": {
-          "allow_dsm_install": "Allow DSM firmware installs from the update entity"
+          "allow_dsm_install": "Allow DSM firmware installs from the update entity",
+          "disabled_modules": "Modules to disable"
         }
       }
     }

@@ -18,6 +18,7 @@ CONF_SCAN_INTERVAL = "scan_interval"
 CONF_OTP_CODE = "otp_code"
 CONF_DEVICE_ID = "device_id"
 CONF_ALLOW_DSM_INSTALL = "allow_dsm_install"
+CONF_DISABLED_MODULES = "disabled_modules"
 
 # Defaults
 DEFAULT_PORT = 5001
@@ -56,6 +57,7 @@ ATTR_PACKAGE_ID = "package_id"
 ATTR_ONLY_UPDATES = "only_updates"
 ATTR_DOWNLOAD_ONLY = "download_only"
 ATTR_TIMEOUT = "timeout"
+ATTR_INSTALL_TIMEOUT = "install_timeout"
 ATTR_CONFIRM = "confirm"
 ATTR_BUILD_BASE = "base"
 ATTR_BUILD_NANO = "nano"
@@ -63,7 +65,7 @@ ATTR_LANG = "lang"
 
 # ── Entity priority: only these key prefixes start enabled ──────────
 # Every other sensor starts DISABLED and appears under
-# "Entità disattive" on the device page — user enables manually.
+# "Entities disabled" on the device page. User enables them manually.
 # Use prefix matching: any key starting with these strings is enabled.
 PRIMARY_PREFIXES: list[str] = [
     # ── System overview ──

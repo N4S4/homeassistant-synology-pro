@@ -66,7 +66,7 @@ run_security_scan:
 
 create_vm_snapshot:
   name: Create VM Snapshot
-  description: Create a snapshot of a virtual machine (VMM) on the Synology NAS.
+  description: Start a snapshot task for a virtual machine (VMM) and return its task id.
   fields:
     vm_name:
       name: VM Name
@@ -111,7 +111,7 @@ delete_vm_snapshot:
 
 list_vm_snapshots:
   name: List VM Snapshots
-  description: List the snapshots of a virtual machine, newest first.
+  description: List the snapshots of a virtual machine, newest first, with lock and consistency state.
   fields:
     vm_name:
       name: VM Name
@@ -207,6 +207,19 @@ update_package:
       selector:
         number:
           min: 10
+          max: 3600
+          unit_of_measurement: seconds
+          mode: box
+    install_timeout:
+      name: Install Timeout
+      description: >-
+        Maximum seconds to wait for the install to finish after the upgrade
+        starts. Default 900. Set 0 to return as soon as the upgrade starts.
+      required: false
+      example: 900
+      selector:
+        number:
+          min: 0
           max: 3600
           unit_of_measurement: seconds
           mode: box
