@@ -55,43 +55,52 @@ def _snapshot_consistency(snapshot: dict) -> str | None:
     return "filesystem_consistent" if snapshot.get("cw_type") else "crash_consistent"
 
 
+def _with_complete_api_catalogue(api):
+    """Use all advertised APIs without altering the shared session catalogue."""
+    # Config flow may have opened this session through FileStation. Its filtered
+    # app_api_list then lacks Package/Upgrade APIs, even though full discovery
+    # already contains them. Keep the merged map local to this service client.
+    api.core_list = {**api.core_list, **api.gen_list}
+    return api
+
+
 def _package_instance(config: dict):
     """Instantiate Package for the given NAS config."""
     from synology_api.core_package import Package
 
-    return Package(
+    return _with_complete_api_catalogue(Package(
         config["host"], config["port"],
         config["username"], config["password"],
         secure=config.get("use_ssl", True),
         cert_verify=config.get("verify_ssl", False),
         dsm_version=config.get("dsm_version", 7),
-    )
+    ))
 
 
 def _sysinfo_instance(config: dict):
     """Instantiate SysInfo for the given NAS config."""
     from synology_api.core_sys_info import SysInfo
 
-    return SysInfo(
+    return _with_complete_api_catalogue(SysInfo(
         config["host"], config["port"],
         config["username"], config["password"],
         secure=config.get("use_ssl", True),
         cert_verify=config.get("verify_ssl", False),
         dsm_version=config.get("dsm_version", 7),
-    )
+    ))
 
 
 def _core_upgrade_instance(config: dict):
     """Instantiate CoreUpgrade for the given NAS config."""
     from synology_api.core_upgrade import CoreUpgrade
 
-    return CoreUpgrade(
+    return _with_complete_api_catalogue(CoreUpgrade(
         config["host"], config["port"],
         config["username"], config["password"],
         secure=config.get("use_ssl", True),
         cert_verify=config.get("verify_ssl", False),
         dsm_version=config.get("dsm_version", 7),
-    )
+    ))
 
 
 def _pending_operation(package: dict):
