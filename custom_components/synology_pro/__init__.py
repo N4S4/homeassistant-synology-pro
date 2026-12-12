@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryNotReady
 
 from .const import CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL, DOMAIN, PLATFORMS
 from .coordinator import SynologyDynamicCoordinator
@@ -21,6 +22,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass, config, scan_interval, entry_id=entry.entry_id
     )
     await coordinator.async_config_entry_first_refresh()
+
+    if not (coordinator.data or {}).get("sensors"):
+        # Without this the entry stays loaded with zero entities, and every
+        # entity shows as unavailable without a reason. Failing the setup moves
+        # the entry to setup_error so Home Assistant shows the problem and
+        # offers a retry.
+        raise ConfigEntryNotReady(
+            "The first probe returned no sensors. Check that the NAS is "
+            "reachable and that the account can still log in."
+        )
+
     hass.data[DOMAIN][entry.entry_id] = coordinator
 
     # Probe deferred modules after the first refresh, so a slow API

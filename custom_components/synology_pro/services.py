@@ -4,8 +4,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from typing import Any
 
+from homeassistant.const import ATTR_AREA_ID, ATTR_DEVICE_ID, ATTR_ENTITY_ID
 from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.service import SupportsResponse
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
@@ -46,6 +51,10 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+#: DSM codes that mean the request itself was malformed. Home Assistant turns a
+#: ServiceValidationError into HTTP 400, which is what a caller mistake deserves.
+_PARAMETER_ERROR_CODES = frozenset({101, 102, 114})
 
 
 def _snapshot_consistency(snapshot: dict) -> str | None:
@@ -252,16 +261,148 @@ def _check_dsm_update_sync(config: dict) -> dict:
     return result
 
 
+def _as_list(value: Any) -> list[str]:
+    """Normalize a service target value into a list of ids."""
+    if not value:
+        return []
+    if isinstance(value, str):
+        return [value]
+    return [item for item in value if isinstance(item, str)]
+
+
+def _resolve_nas_config(
+    hass: HomeAssistant,
+    call: ServiceCall | None = None,
+    *,
+    require_target: bool = False,
+) -> dict | None:
+    """Resolve the NAS config targeted by a service call.
+
+    The target is resolved from the service call: an entity in the target is
+    mapped to its device, a device carries its config entry, and an area is
+    expanded to every device in that area. When no target is given and only one
+    entry is configured the call applies to it. With several entries a read
+    falls back to the first one with a warning, while a call that changes state
+    on the NAS is rejected so it cannot hit the wrong device.
+    """
+    coordinators = {
+        entry_id: data
+        for entry_id, data in hass.data.get(DOMAIN, {}).items()
+        if isinstance(data, DataUpdateCoordinator)
+    }
+    if not coordinators:
+        return None
+
+    if call is not None:
+        device_ids = _as_list(call.data.get(ATTR_DEVICE_ID))
+        area_ids = _as_list(call.data.get(ATTR_AREA_ID))
+        entity_ids = _as_list(call.data.get(ATTR_ENTITY_ID))
+        target_given = bool(device_ids or area_ids or entity_ids)
+
+        entity_registry = er.async_get(hass)
+        device_registry = dr.async_get(hass)
+
+        for entity_id in entity_ids:
+            entity = entity_registry.async_get(entity_id)
+            if entity is not None and entity.device_id:
+                device_ids.append(entity.device_id)
+
+        if area_ids:
+            wanted = set(area_ids)
+            device_ids.extend(
+                device.id
+                for device in device_registry.devices.values()
+                if device.area_id in wanted
+            )
+
+        for device_id in device_ids:
+            device = device_registry.async_get(device_id)
+            if device is None:
+                continue
+            # Match through the identifier the integration registers, which is
+            # (DOMAIN, host). Never resolve through the config entry link: that
+            # attribute is deprecated and, more importantly, an unresolved
+            # target must not silently fall back to another NAS.
+            for ident in device.identifiers:
+                if not ident or ident[0] != DOMAIN or len(ident) < 2:
+                    continue
+                for coordinator in coordinators.values():
+                    if str(coordinator.config.get("host")) == str(ident[1]):
+                        return coordinator.config
+
+        if target_given:
+            raise ServiceValidationError(
+                "The selected target is not backed by a loaded Synology NAS "
+                "entry. Check the target device and that its entry is set up."
+            )
+
+    if len(coordinators) == 1:
+        return next(iter(coordinators.values())).config
+
+    if require_target:
+        raise ServiceValidationError(
+            f"{len(coordinators)} Synology NAS entries are configured. "
+            "Select the target NAS with a device, entity or area in the "
+            "service target before calling this service."
+        )
+
+    first = next(iter(coordinators.values())).config
+    _LOGGER.warning(
+        "Service call reached %d Synology NAS entries without a target, "
+        "using %s. Select a device in the target to choose the NAS.",
+        len(coordinators),
+        first.get("host"),
+    )
+    return first
+
+
 async def async_register_services(hass: HomeAssistant) -> None:
     """Register all custom services."""
+    if hass.services.has_service(DOMAIN, SERVICE_CREATE_SNAPSHOT):
+        # Registration is already done by the first config entry. The handlers
+        # read hass.data at call time, so one registration serves every entry.
+        return
 
-    def _get_nas_config() -> dict | None:
-        """Get NAS config from the shared coordinator."""
-        entries = hass.data.get(DOMAIN, {})
-        for data in entries.values():
-            if isinstance(data, DataUpdateCoordinator):
-                return data.config
-        return None
+    def _get_nas_config(
+        call: ServiceCall | None = None,
+        *,
+        require_target: bool = False,
+    ) -> dict | None:
+        """Resolve the NAS config targeted by a service call."""
+        return _resolve_nas_config(
+            hass, call, require_target=require_target
+        )
+
+    def _nas_error(action: str, exc: Exception) -> HomeAssistantError:
+        """Turn a library failure into an error the UI can show.
+
+        Home Assistant answers 400 for a ServiceValidationError and 500 for a
+        plain HomeAssistantError, so a request the NAS rejected for a bad
+        parameter has to be the former: a wrong container name is a caller
+        mistake, not a server fault.
+        """
+        code = getattr(exc, "error_code", None)
+        detail = str(exc) or exc.__class__.__name__
+        if code is not None:
+            message = f"{action} failed on the NAS (error {code}): {detail}"
+        else:
+            message = f"{action} failed on the NAS: {detail}"
+        if code in _PARAMETER_ERROR_CODES:
+            return ServiceValidationError(message)
+        return HomeAssistantError(message)
+
+    async def _run_guarded(action: str, job):
+        """Run a blocking helper in the executor and map its errors.
+
+        Library exceptions carry the numeric DSM code and dozens of codes share
+        one generic sentence, so the code has to reach the message. Without this
+        the exception escapes the handler and HA answers 500 instead of showing
+        what the NAS refused.
+        """
+        try:
+            return await hass.async_add_executor_job(job)
+        except Exception as exc:  # noqa: BLE001
+            raise _nas_error(action, exc) from exc
 
     def _package_error(
         package_id: str, exc: Exception, **extra
@@ -312,7 +453,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
 
     async def create_snapshot(call: ServiceCall):
         """Create a snapshot of a shared folder."""
-        config = _get_nas_config()
+        config = _get_nas_config(call, require_target=True)
         if not config:
             _LOGGER.error("No NAS config found")
             return
@@ -332,12 +473,12 @@ async def async_register_services(hass: HomeAssistant) -> None:
             )
             snap.create_snapshot(share, desc)
 
-        await hass.async_add_executor_job(_run)
+        await _run_guarded("Create snapshot", _run)
         _LOGGER.info("Snapshot created for %s: %s", share, desc)
 
     async def delete_snapshot(call: ServiceCall):
         """Delete a snapshot."""
-        config = _get_nas_config()
+        config = _get_nas_config(call, require_target=True)
         if not config:
             _LOGGER.error("No NAS config found")
             return
@@ -357,12 +498,12 @@ async def async_register_services(hass: HomeAssistant) -> None:
             )
             snap.delete_snapshot(share, name)
 
-        await hass.async_add_executor_job(_run)
+        await _run_guarded("Delete snapshot", _run)
         _LOGGER.info("Snapshot deleted: %s/%s", share, name)
 
     async def restart_container(call: ServiceCall):
         """Restart a Docker container."""
-        config = _get_nas_config()
+        config = _get_nas_config(call, require_target=True)
         if not config:
             _LOGGER.error("No NAS config found")
             return
@@ -381,12 +522,12 @@ async def async_register_services(hass: HomeAssistant) -> None:
             )
             docker.restart_container(container_id)
 
-        await hass.async_add_executor_job(_run)
+        await _run_guarded("Restart container", _run)
         _LOGGER.info("Container restarted: %s", container_id)
 
     async def update_container(call: ServiceCall):
         """Pull latest image and recreate a container."""
-        config = _get_nas_config()
+        config = _get_nas_config(call, require_target=True)
         if not config:
             _LOGGER.error("No NAS config found")
             return
@@ -415,13 +556,13 @@ async def async_register_services(hass: HomeAssistant) -> None:
                     return image
             return None
 
-        image = await hass.async_add_executor_job(_run)
+        image = await _run_guarded("Update container", _run)
         if image is not None:
             _LOGGER.info("Container updated: %s", container_id)
 
     async def run_security_scan(call: ServiceCall):
         """Run a Security Advisor scan."""
-        config = _get_nas_config()
+        config = _get_nas_config(call, require_target=True)
         if not config:
             _LOGGER.error("No NAS config found")
             return
@@ -438,12 +579,12 @@ async def async_register_services(hass: HomeAssistant) -> None:
             )
             advisor.run_scan()
 
-        await hass.async_add_executor_job(_run)
+        await _run_guarded("Run security scan", _run)
         _LOGGER.info("Security scan triggered")
 
     async def list_packages(call: ServiceCall):
         """List installed packages with their version and update state."""
-        config = _get_nas_config()
+        config = _get_nas_config(call)
         if not config:
             _LOGGER.error("No NAS config found")
             return {"packages": [], "count": 0}
@@ -456,7 +597,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
 
     async def check_dsm_update(call: ServiceCall):
         """Check whether a DSM system update is available."""
-        config = _get_nas_config()
+        config = _get_nas_config(call)
         if not config:
             _LOGGER.error("No NAS config found")
             return {"available": False, "error": "No NAS config found"}
@@ -465,7 +606,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
 
     async def update_package(call: ServiceCall):
         """Download and install the latest version of an installed package."""
-        config = _get_nas_config()
+        config = _get_nas_config(call, require_target=True)
         if not config:
             _LOGGER.error("No NAS config found")
             return {"success": False, "error": "No NAS config found"}
@@ -740,7 +881,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
 
     async def download_dsm_update(call: ServiceCall):
         """Start the DSM system update download and optionally wait for it."""
-        config = _get_nas_config()
+        config = _get_nas_config(call, require_target=True)
         if not config:
             _LOGGER.error("No NAS config found")
             return {"success": False, "error": "No NAS config found"}
@@ -857,7 +998,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
 
     async def install_dsm_update(call: ServiceCall):
         """Install the downloaded DSM update after the DSM pre-checks."""
-        config = _get_nas_config()
+        config = _get_nas_config(call, require_target=True)
         if not config:
             _LOGGER.error("No NAS config found")
             return {"success": False, "error": "No NAS config found"}
@@ -1014,7 +1155,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
 
     async def create_vm_snapshot(call: ServiceCall):
         """Start a snapshot of a virtual machine and return its task id."""
-        config = _get_nas_config()
+        config = _get_nas_config(call, require_target=True)
         if not config:
             _LOGGER.error("No NAS config found")
             return {"success": False, "error": "No NAS config found"}
@@ -1068,7 +1209,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
 
     async def delete_vm_snapshot(call: ServiceCall):
         """Delete a snapshot of a virtual machine."""
-        config = _get_nas_config()
+        config = _get_nas_config(call, require_target=True)
         if not config:
             _LOGGER.error("No NAS config found")
             return
@@ -1083,12 +1224,12 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 return
             virt.delete_snapshot(guest_id, snapshot_id)
 
-        await hass.async_add_executor_job(_run)
+        await _run_guarded("Delete VM snapshot", _run)
         _LOGGER.info("VM snapshot deleted for %s: %s", vm_name, snapshot_id)
 
     async def list_vm_snapshots(call: ServiceCall):
         """List the snapshots of a virtual machine, newest first."""
-        config = _get_nas_config()
+        config = _get_nas_config(call)
         if not config:
             _LOGGER.error("No NAS config found")
             return {"snapshots": []}
@@ -1134,7 +1275,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
 
     async def restore_vm_snapshot(call: ServiceCall):
         """Restore a virtual machine from a snapshot."""
-        config = _get_nas_config()
+        config = _get_nas_config(call, require_target=True)
         if not config:
             _LOGGER.error("No NAS config found")
             return
@@ -1149,12 +1290,12 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 return
             virt.restore_snapshot(guest_id, snapshot_id)
 
-        await hass.async_add_executor_job(_run)
+        await _run_guarded("Restore VM snapshot", _run)
         _LOGGER.info("VM restored from snapshot %s for %s", snapshot_id, vm_name)
 
     async def list_vm(call: ServiceCall):
         """List all virtual machines with their status and details."""
-        config = _get_nas_config()
+        config = _get_nas_config(call)
         if not config:
             _LOGGER.error("No NAS config found")
             return {"vms": []}

@@ -37,11 +37,10 @@ async def async_setup_entry(
         if meta["type"] != "bool":
             continue
 
-        value = meta["value"]
         device_class = None
         icon = "mdi:checkbox-marked"
 
-        key_lower = sensor_key.lower()
+        key_lower = sensor_key.casefold()
         if "warn" in key_lower or "fail" in key_lower or "error" in key_lower:
             device_class = BinarySensorDeviceClass.PROBLEM
             icon = "mdi:alert-circle"
@@ -65,6 +64,38 @@ async def async_setup_entry(
 
     _LOGGER.info("Synology Pro: discovered %d binary sensors", len(entities))
     async_add_entities(entities)
+
+    def _add_new_binary_sensors() -> None:
+        """Add binary sensors discovered after setup, for example deferred modules."""
+        known = {getattr(entity, "_sensor_key", None) for entity in entities}
+        new_entities = []
+        for sensor_key, meta in coordinator.data.get("sensors", {}).items():
+            if meta["type"] != "bool" or sensor_key in known:
+                continue
+            device_class = None
+            icon = "mdi:checkbox-marked"
+            key_lower = sensor_key.casefold()
+            if "warn" in key_lower or "fail" in key_lower or "error" in key_lower:
+                device_class = BinarySensorDeviceClass.PROBLEM
+                icon = "mdi:alert-circle"
+            elif "running" in key_lower:
+                device_class = BinarySensorDeviceClass.RUNNING
+                icon = "mdi:play-circle"
+            new_entities.append(
+                SynologyDynamicBinarySensor(
+                    coordinator,
+                    sensor_key,
+                    sensor_key,
+                    device_class,
+                    icon,
+                    enabled_default=is_entity_enabled_default(sensor_key),
+                )
+            )
+        if new_entities:
+            async_add_entities(new_entities)
+            entities.extend(new_entities)
+
+    coordinator.async_add_listener(_add_new_binary_sensors)
 
     # ── Explicit one-time disable of secondary binary sensors ──
     if not entry.data.get("_bin_entities_setup_v3"):

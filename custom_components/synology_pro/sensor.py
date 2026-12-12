@@ -40,7 +40,6 @@ async def async_setup_entry(
     discovered = coordinator.data.get("sensors", {})
 
     for sensor_key, meta in discovered.items():
-        value = meta["value"]
         val_type = meta["type"]
 
         # Determine sensor characteristics
@@ -51,7 +50,7 @@ async def async_setup_entry(
 
         if val_type in ("int", "float"):
             state_class = SensorStateClass.MEASUREMENT
-            key_lower = sensor_key.lower()
+            key_lower = sensor_key.casefold()
             if "temp" in key_lower or "temperature" in key_lower:
                 device_class = SensorDeviceClass.TEMPERATURE
                 unit = UnitOfTemperature.CELSIUS
@@ -80,6 +79,55 @@ async def async_setup_entry(
 
     _LOGGER.info("Synology Pro: discovered %d sensors", len(entities))
     async_add_entities(entities)
+
+    def _add_new_sensors() -> None:
+        """Add sensors discovered after setup, for example deferred modules."""
+        known = {entity._sensor_key for entity in entities}
+        new_entities = []
+        for sensor_key, meta in coordinator.data.get("sensors", {}).items():
+            if sensor_key in known:
+                continue
+            val_type = meta["type"]
+            device_class = None
+            state_class = None
+            unit = None
+            icon = "mdi:nas"
+            if val_type in ("int", "float"):
+                state_class = SensorStateClass.MEASUREMENT
+                key_lower = sensor_key.casefold()
+                if "temp" in key_lower or "temperature" in key_lower:
+                    device_class = SensorDeviceClass.TEMPERATURE
+                    unit = UnitOfTemperature.CELSIUS
+                    icon = "mdi:thermometer"
+                elif "ram" in key_lower or "memory" in key_lower:
+                    unit = UnitOfInformation.MEGABYTES
+                    icon = "mdi:memory"
+                elif "percent" in key_lower or "usage" in key_lower or "load" in key_lower:
+                    unit = PERCENTAGE
+                    icon = "mdi:gauge"
+                elif "speed" in key_lower or "fan" in key_lower:
+                    icon = "mdi:fan"
+                elif "uptime" in key_lower:
+                    icon = "mdi:timer-outline"
+                elif "disk" in key_lower:
+                    icon = "mdi:harddisk"
+            new_entities.append(
+                SynologyDynamicSensor(
+                    coordinator,
+                    sensor_key,
+                    sensor_key,
+                    unit,
+                    device_class,
+                    state_class,
+                    icon,
+                    enabled_default=is_entity_enabled_default(sensor_key),
+                )
+            )
+        if new_entities:
+            async_add_entities(new_entities)
+            entities.extend(new_entities)
+
+    coordinator.async_add_listener(_add_new_sensors)
 
     # ── Explicit one-time disable of secondary entities ──
     # Does NOT rely on _attr_entity_registry_enabled_default (which

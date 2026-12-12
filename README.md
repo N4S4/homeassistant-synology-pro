@@ -61,6 +61,13 @@ library. No hardcoded entities.
 - `synology_pro.download_dsm_update`: Download the DSM firmware update
 - `synology_pro.install_dsm_update`: Install the downloaded DSM update
 
+Every service accepts a **target**. Pick the NAS in the device, entity or area
+selector and the call runs against that NAS. Without a target, with one NAS
+configured, the call applies to it. With several NAS configured, a call that
+changes anything on the NAS is rejected until you select the target, so it
+cannot hit the wrong device. A target that does not belong to a loaded Synology
+Pro entry is refused as well, instead of falling back to another NAS.
+
 ### VM Snapshots (Virtual Machine Manager)
 
 These services snapshot and roll back virtual machines running on your NAS
@@ -137,7 +144,7 @@ it cannot be updated from here.
 | Service | Fields | Response |
 |---------|--------|----------|
 | `list_packages` | `package_id` (optional), `only_updates` (optional, default false) | `packages` list and `count` |
-| `update_package` | `package_id` (required), `download_only` (optional, default false), `timeout` (optional, default 300 s) | `success`, `up_to_date`, `downloaded`, `installed`, `version` |
+| `update_package` | `package_id` (required), `download_only` (optional, default false), `timeout` (optional, default 300 s), `install_timeout` (optional, default 900 s, 0 returns after the upgrade starts) | `success`, `up_to_date`, `downloaded`, `installed`, `version` |
 | `check_dsm_update` | none | `available`, `version`, `title`, `release_notes`, `details` |
 | `download_dsm_update` | `timeout` (optional, default 300 s, 0 returns after the start) | `success`, `started`, `completed`, `percent`, `status` |
 | `install_dsm_update` | `confirm` (required true), `base` and `nano` (optional build), `lang` (optional, default `enu`) | `success`, `installing`, `note`, `steps` |
@@ -173,7 +180,59 @@ non-critical target first.
 ### Multiple NAS devices
 
 You can add more than one NAS. Each device keeps its own entities, so two
-devices never mix or overwrite each other, even after a reload.
+devices never mix or overwrite each other, even after a reload. Each entry also
+keeps its own library session, so a login for one NAS is never reused for
+another.
+
+Services are shared by every entry. To run one against a specific NAS, select
+that device in the service target. A call with no target and no ambiguity
+applies to the only NAS configured. With two or more NAS, a service that
+changes state is refused until the target is selected.
+
+A single NAS is added once. Two entries on the same host compute the same
+entity identities, so Home Assistant rejects the second set of entities and the
+registry ends up split between the two. This does not depend on the account: an
+admin and a normal user with the same permissions collide in exactly the same
+way, and the sensors every account can read (model, uptime, temperature, disks)
+collide even when the permissions differ. Use one entry per NAS.
+
+## Troubleshooting
+
+### The entry is loaded but every entity is unavailable
+
+The first probe returned nothing, so the platforms created no entities and the
+registry restored the old ones as unavailable. Release 0.2.9 fails the setup in
+that case, so the entry shows as an error with a retry button instead of staying
+quietly empty. If you are on an older version, reload the config entry and check
+that the NAS is reachable.
+
+### The log repeats `Invalid session / SID not found`
+
+DSM invalidated the login the library cached, and the request came back with DSM
+error 119. `synology-api` keeps one session per connection and reuses it, so a
+session that DSM drops (a NAS reboot, sessions disconnected from the DSM
+interface, idle expiry, another login with the same device token) stays broken
+and every later request fails.
+
+Reloading the config entry does not help. The session cache is class state that
+lives for the whole Home Assistant process, so a reload picks up the same dead
+session. Restarting Home Assistant is what clears it.
+
+Removing the entry and adding the NAS again does not clear it either: the cache
+key is built from the connection and the account, so the new entry computes the
+same key and picks up the same dead session.
+
+1. Restart Home Assistant. If the entry comes back healthy, the cause was the
+   stale session.
+2. If it fails again within minutes, look for whatever else signs in to that NAS
+   with the same account and the same device token.
+3. To tell a NAS or credential problem from a session problem, build a client
+   with `reuse_session=False` from a separate process. That path logs in fresh
+   and bypasses the cache.
+
+The library fix is prepared but not published yet: on error 119 it drops the
+cached session and logs in once more. Until it ships, restarting Home
+Assistant stays the answer.
 
 ## Installation
 
@@ -224,6 +283,7 @@ Open **Settings → Devices & Services → Synology Pro → Configure** to set:
 | Option | Description | Default |
 |--------|-------------|---------|
 | **Allow DSM firmware installs from the update entity** | Adds the install button to the DSM update entity. The install downloads the firmware, runs the DSM pre-checks and reboots the NAS. | Off |
+| **Modules to disable** | API modules the coordinator skips, so their entities are not created. Useful when a module hangs or a package is not installed. | None |
 
 The option is read live. With it off, the DSM update entity is read only and
 `synology_pro.install_dsm_update` still requires `confirm: true`.
@@ -350,7 +410,7 @@ Use a restricted account for a leaner integration, or an admin account for full 
 
 - Home Assistant 2024.1+
 - Python 3.11+
-- `synology-api >= 0.9.6` (auto-installed)
+- `synology-api >= 0.9.6.1` (auto-installed)
 
 ## Contributing
 

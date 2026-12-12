@@ -1,5 +1,8 @@
 create_snapshot:
   name: Create Snapshot
+  target:
+    device:
+      integration: synology_pro
   description: Create a snapshot of a shared folder on the Synology NAS.
   fields:
     share:
@@ -19,6 +22,9 @@ create_snapshot:
 
 delete_snapshot:
   name: Delete Snapshot
+  target:
+    device:
+      integration: synology_pro
   description: Delete a snapshot of a shared folder.
   fields:
     share:
@@ -38,6 +44,9 @@ delete_snapshot:
 
 restart_container:
   name: Restart Container
+  target:
+    device:
+      integration: synology_pro
   description: Restart a Docker container on the Synology NAS.
   fields:
     container_id:
@@ -50,6 +59,9 @@ restart_container:
 
 update_container:
   name: Update Container
+  target:
+    device:
+      integration: synology_pro
   description: Pull the latest image and recreate a Docker container.
   fields:
     container_id:
@@ -62,10 +74,16 @@ update_container:
 
 run_security_scan:
   name: Run Security Scan
+  target:
+    device:
+      integration: synology_pro
   description: Trigger a Security Advisor scan on the Synology NAS.
 
 create_vm_snapshot:
   name: Create VM Snapshot
+  target:
+    device:
+      integration: synology_pro
   description: Start a snapshot task for a virtual machine (VMM) and return its task id.
   fields:
     vm_name:
@@ -92,6 +110,9 @@ create_vm_snapshot:
 
 delete_vm_snapshot:
   name: Delete VM Snapshot
+  target:
+    device:
+      integration: synology_pro
   description: Delete a snapshot of a virtual machine.
   fields:
     vm_name:
@@ -111,6 +132,9 @@ delete_vm_snapshot:
 
 list_vm_snapshots:
   name: List VM Snapshots
+  target:
+    device:
+      integration: synology_pro
   description: List the snapshots of a virtual machine, newest first, with lock and consistency state.
   fields:
     vm_name:
@@ -132,6 +156,9 @@ list_vm_snapshots:
 
 restore_vm_snapshot:
   name: Restore VM Snapshot
+  target:
+    device:
+      integration: synology_pro
   description: Restore a virtual machine from a snapshot.
   fields:
     vm_name:
@@ -151,6 +178,9 @@ restore_vm_snapshot:
 
 list_packages:
   name: List Packages
+  target:
+    device:
+      integration: synology_pro
   description: >-
     List packages installed through Package Center with their version and update
     state. Packages installed outside Package Center, such as Docker containers
@@ -173,12 +203,18 @@ list_packages:
 
 check_dsm_update:
   name: Check DSM Update
+  target:
+    device:
+      integration: synology_pro
   description: >-
     Check whether a DSM system update is available. This only reads the update
     server response, it does not download or install anything.
 
 update_package:
   name: Update Package
+  target:
+    device:
+      integration: synology_pro
   description: >-
     Download and install the latest version of an installed package, by package
     ID. Set download only to stop after the download.
@@ -226,6 +262,9 @@ update_package:
 
 list_vm:
   name: List VMs
+  target:
+    device:
+      integration: synology_pro
   description: List all virtual machines with their name, status and details.
   fields:
     vm_name:
@@ -238,6 +277,9 @@ list_vm:
 
 download_dsm_update:
   name: Download DSM Update
+  target:
+    device:
+      integration: synology_pro
   description: >-
     Start the DSM system update download. This only fetches the update file, it
     does not install anything. Set timeout to 0 to start the download and return
@@ -259,6 +301,9 @@ download_dsm_update:
 
 install_dsm_update:
   name: Install DSM Update
+  target:
+    device:
+      integration: synology_pro
   description: >-
     Install the DSM update that was already downloaded. This reboots the NAS and
     interrupts every service on it, and it cannot be undone. The service runs the

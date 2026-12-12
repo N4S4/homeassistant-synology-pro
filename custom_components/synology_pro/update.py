@@ -11,6 +11,7 @@ from homeassistant.components.update import UpdateEntity, UpdateEntityFeature
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .const import ATTR_INSTALL_TIMEOUT, CONF_ALLOW_DSM_INSTALL, DOMAIN
@@ -57,6 +58,19 @@ class SynologyUpdatesCoordinator(DataUpdateCoordinator):
         except Exception as exc:  # pragma: no cover - defensive
             _LOGGER.warning("Package update check failed: %s", exc)
         return {"dsm": dsm, "packages": packages}
+
+
+def _service_target(hass: HomeAssistant, config: dict) -> dict | None:
+    """Return the service target that points at this entry's NAS device.
+
+    The update entities call the integration services, and those refuse to run
+    without a target once more than one NAS is configured. Resolving the device
+    from the identifier keeps the install button bound to its own NAS.
+    """
+    device = dr.async_get(hass).async_get_device({(DOMAIN, config.get("host"))})
+    if device is None:
+        return None
+    return {"device_id": device.id}
 
 
 async def async_setup_entry(
@@ -167,6 +181,7 @@ class SynologyDSMUpdateEntity(UpdateEntity):
                 {"timeout": 1800},
                 blocking=True,
                 return_response=True,
+                target=_service_target(self.hass, self._main.config),
             )
             if not isinstance(download, dict) or not download.get("completed"):
                 error = (download or {}).get("error", "unknown error")
@@ -178,6 +193,7 @@ class SynologyDSMUpdateEntity(UpdateEntity):
                 {"confirm": True},
                 blocking=True,
                 return_response=True,
+                target=_service_target(self.hass, self._main.config),
             )
             if not isinstance(install, dict) or not install.get("success"):
                 error = (install or {}).get("error", "unknown error")
@@ -248,6 +264,7 @@ class SynologyPackageUpdateEntity(UpdateEntity):
                 },
                 blocking=True,
                 return_response=True,
+                target=_service_target(self.hass, self.coordinator.config),
             )
         except Exception:
             self._attr_in_progress = False
