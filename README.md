@@ -61,12 +61,22 @@ library. No hardcoded entities.
 - `synology_pro.download_dsm_update`: Download the DSM firmware update
 - `synology_pro.install_dsm_update`: Install the downloaded DSM update
 
-Every service accepts a **target**. Pick the NAS in the device, entity or area
-selector and the call runs against that NAS. Without a target, with one NAS
-configured, the call applies to it. With several NAS configured, a call that
-changes anything on the NAS is rejected until you select the target, so it
-cannot hit the wrong device. A target that does not belong to a loaded Synology
+Every service has a **NAS** field, a device selector that lists the Synology Pro
+devices. Pick the NAS there and the call runs against it. Without it, with one
+NAS configured, the call applies to that one. With several NAS configured, a
+call that changes anything on the NAS is rejected until the NAS is picked, so it
+cannot hit the wrong device. A device that does not belong to a loaded Synology
 Pro entry is refused as well, instead of falling back to another NAS.
+
+```yaml
+action: synology_pro.restart_container
+data:
+  device_id: 0123456789abcdef0123456789abcdef
+  container_id: plex
+```
+
+The field is `device_id`, the same attribute Home Assistant uses for service
+targets, so a YAML call written with `target: device_id: ...` keeps working.
 
 ### VM Snapshots (Virtual Machine Manager)
 
@@ -184,10 +194,10 @@ devices never mix or overwrite each other, even after a reload. Each entry also
 keeps its own library session, so a login for one NAS is never reused for
 another.
 
-Services are shared by every entry. To run one against a specific NAS, select
-that device in the service target. A call with no target and no ambiguity
-applies to the only NAS configured. With two or more NAS, a service that
-changes state is refused until the target is selected.
+Services are shared by every entry. To run one against a specific NAS, pick it
+in the NAS field of the service. A call that leaves the field empty, with no
+other indication, applies to the only NAS configured. With two or more NAS, a
+service that changes state is refused until the NAS is picked.
 
 A single NAS is added once. Two entries on the same host compute the same
 entity identities, so Home Assistant rejects the second set of entities and the

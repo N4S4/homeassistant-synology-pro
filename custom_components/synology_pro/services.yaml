@@ -1,10 +1,14 @@
 create_snapshot:
   name: Create Snapshot
-  target:
-    device:
-      integration: synology_pro
   description: Create a snapshot of a shared folder on the Synology NAS.
   fields:
+    device_id:
+      name: NAS
+      description: The Synology NAS to act on.
+      required: false
+      selector:
+        device:
+          integration: synology_pro
     share:
       name: Shared Folder
       description: Name of the shared folder to snapshot.
@@ -22,11 +26,15 @@ create_snapshot:
 
 delete_snapshot:
   name: Delete Snapshot
-  target:
-    device:
-      integration: synology_pro
   description: Delete a snapshot of a shared folder.
   fields:
+    device_id:
+      name: NAS
+      description: The Synology NAS to act on.
+      required: false
+      selector:
+        device:
+          integration: synology_pro
     share:
       name: Shared Folder
       description: Name of the shared folder.
@@ -44,11 +52,15 @@ delete_snapshot:
 
 restart_container:
   name: Restart Container
-  target:
-    device:
-      integration: synology_pro
   description: Restart a Docker container on the Synology NAS.
   fields:
+    device_id:
+      name: NAS
+      description: The Synology NAS to act on.
+      required: false
+      selector:
+        device:
+          integration: synology_pro
     container_id:
       name: Container ID
       description: ID or name of the Docker container to restart.
@@ -59,11 +71,15 @@ restart_container:
 
 update_container:
   name: Update Container
-  target:
-    device:
-      integration: synology_pro
   description: Pull the latest image and recreate a Docker container.
   fields:
+    device_id:
+      name: NAS
+      description: The Synology NAS to act on.
+      required: false
+      selector:
+        device:
+          integration: synology_pro
     container_id:
       name: Container ID
       description: ID or name of the Docker container to update.
@@ -74,18 +90,27 @@ update_container:
 
 run_security_scan:
   name: Run Security Scan
-  target:
-    device:
-      integration: synology_pro
   description: Trigger a Security Advisor scan on the Synology NAS.
+  fields:
+    device_id:
+      name: NAS
+      description: The Synology NAS to act on.
+      required: false
+      selector:
+        device:
+          integration: synology_pro
 
 create_vm_snapshot:
   name: Create VM Snapshot
-  target:
-    device:
-      integration: synology_pro
   description: Start a snapshot task for a virtual machine (VMM) and return its task id.
   fields:
+    device_id:
+      name: NAS
+      description: The Synology NAS to act on.
+      required: false
+      selector:
+        device:
+          integration: synology_pro
     vm_name:
       name: VM Name
       description: Name of the virtual machine to snapshot.
@@ -110,11 +135,15 @@ create_vm_snapshot:
 
 delete_vm_snapshot:
   name: Delete VM Snapshot
-  target:
-    device:
-      integration: synology_pro
   description: Delete a snapshot of a virtual machine.
   fields:
+    device_id:
+      name: NAS
+      description: The Synology NAS to act on.
+      required: false
+      selector:
+        device:
+          integration: synology_pro
     vm_name:
       name: VM Name
       description: Name of the virtual machine.
@@ -132,11 +161,15 @@ delete_vm_snapshot:
 
 list_vm_snapshots:
   name: List VM Snapshots
-  target:
-    device:
-      integration: synology_pro
   description: List the snapshots of a virtual machine, newest first, with lock and consistency state.
   fields:
+    device_id:
+      name: NAS
+      description: The Synology NAS to act on.
+      required: false
+      selector:
+        device:
+          integration: synology_pro
     vm_name:
       name: VM Name
       description: Name of the virtual machine.
@@ -156,11 +189,15 @@ list_vm_snapshots:
 
 restore_vm_snapshot:
   name: Restore VM Snapshot
-  target:
-    device:
-      integration: synology_pro
   description: Restore a virtual machine from a snapshot.
   fields:
+    device_id:
+      name: NAS
+      description: The Synology NAS to act on.
+      required: false
+      selector:
+        device:
+          integration: synology_pro
     vm_name:
       name: VM Name
       description: Name of the virtual machine.
@@ -178,14 +215,18 @@ restore_vm_snapshot:
 
 list_packages:
   name: List Packages
-  target:
-    device:
-      integration: synology_pro
   description: >-
     List packages installed through Package Center with their version and update
     state. Packages installed outside Package Center, such as Docker containers
     or manually uploaded spk files, do not appear here.
   fields:
+    device_id:
+      name: NAS
+      description: The Synology NAS to act on.
+      required: false
+      selector:
+        device:
+          integration: synology_pro
     package_id:
       name: Package ID
       description: Optional. Return only this package.
@@ -203,22 +244,31 @@ list_packages:
 
 check_dsm_update:
   name: Check DSM Update
-  target:
-    device:
-      integration: synology_pro
   description: >-
     Check whether a DSM system update is available. This only reads the update
     server response, it does not download or install anything.
+  fields:
+    device_id:
+      name: NAS
+      description: The Synology NAS to act on.
+      required: false
+      selector:
+        device:
+          integration: synology_pro
 
 update_package:
   name: Update Package
-  target:
-    device:
-      integration: synology_pro
   description: >-
     Download and install the latest version of an installed package, by package
     ID. Set download only to stop after the download.
   fields:
+    device_id:
+      name: NAS
+      description: The Synology NAS to act on.
+      required: false
+      selector:
+        device:
+          integration: synology_pro
     package_id:
       name: Package ID
       description: ID of the installed package to update.
@@ -262,11 +312,15 @@ update_package:
 
 list_vm:
   name: List VMs
-  target:
-    device:
-      integration: synology_pro
   description: List all virtual machines with their name, status and details.
   fields:
+    device_id:
+      name: NAS
+      description: The Synology NAS to act on.
+      required: false
+      selector:
+        device:
+          integration: synology_pro
     vm_name:
       name: VM Name
       description: Optional. Filter the result to a single virtual machine by name.
@@ -277,14 +331,18 @@ list_vm:
 
 download_dsm_update:
   name: Download DSM Update
-  target:
-    device:
-      integration: synology_pro
   description: >-
     Start the DSM system update download. This only fetches the update file, it
     does not install anything. Set timeout to 0 to start the download and return
     without waiting.
   fields:
+    device_id:
+      name: NAS
+      description: The Synology NAS to act on.
+      required: false
+      selector:
+        device:
+          integration: synology_pro
     timeout:
       name: Timeout
       description: >-
@@ -301,15 +359,19 @@ download_dsm_update:
 
 install_dsm_update:
   name: Install DSM Update
-  target:
-    device:
-      integration: synology_pro
   description: >-
     Install the DSM update that was already downloaded. This reboots the NAS and
     interrupts every service on it, and it cannot be undone. The service runs the
     DSM feasibility and pre-checks first and stops when one reports a blocking
     problem.
   fields:
+    device_id:
+      name: NAS
+      description: The Synology NAS to act on.
+      required: false
+      selector:
+        device:
+          integration: synology_pro
     confirm:
       name: Confirm
       description: >-
