@@ -420,7 +420,7 @@ Use a restricted account for a leaner integration, or an admin account for full 
 
 - Home Assistant 2024.1+
 - Python 3.11+
-- `synology-api >= 0.9.6.1` (auto-installed)
+- `synology-api >= 2027.1.0` (auto-installed)
 
 ## Contributing
 
