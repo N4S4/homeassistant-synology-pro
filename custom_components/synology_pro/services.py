@@ -719,6 +719,12 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 }
             volume_path = check_data.get("volume_path")
             if not volume_path:
+                # A system package answers without a volume: Package Center
+                # takes the first volume of the list in that case.
+                volumes = check_data.get("volume_list") or []
+                if volumes:
+                    volume_path = volumes[0].get("mount_point")
+            if not volume_path:
                 return {
                     "error": "DSM returned no installation volume.",
                     "details": check,

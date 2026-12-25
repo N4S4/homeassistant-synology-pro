@@ -99,6 +99,22 @@ class UpdatePackageTests(unittest.TestCase):
         self.assertEqual(result["installed_version"], "1.1-2")
         self.assertEqual(result["previous_version"], "1.0-1")
 
+    def test_system_package_falls_back_to_the_first_volume(self):
+        class SystemPackage(FakePackage):
+            def check_installation(self, package_id):
+                return {"success": True, "data": {
+                    "is_occupied": False, "volume_path": "",
+                    "volume_count": 1,
+                    "volume_list": [{"mount_point": "/volume1"}]}}
+
+        pkg = SystemPackage()
+        result = self._call(pkg, install_timeout=30)
+        package_id, volume_path, _ = pkg.quick_call
+        self.assertEqual(package_id, "LogCenter")
+        self.assertEqual(volume_path, "/volume1")
+        self.assertTrue(result["success"])
+        self.assertTrue(result["installed"])
+
     def test_zero_install_timeout_returns_after_the_start(self):
         pkg = FakePackage()
         result = self._call(pkg, install_timeout=0)
