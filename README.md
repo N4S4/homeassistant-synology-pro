@@ -137,8 +137,8 @@ the sensor discovery above: the update platform adds one DSM entity and one
 entity per installed package, not thousands of sensors.
 
 - A package with a pending update shows the installed and the available
-  version. **Install** downloads the spk, verifies it and upgrades the
-  package. It is the same path as `synology_pro.update_package`.
+  version. **Install** asks Package Center to download and install the
+  update in one call. It is the same path as `synology_pro.update_package`.
 - The DSM entity shows the installed version and, when DSM reports one, the
   available firmware with its release notes. The install button is disabled
   by default because the install reboots the NAS. Enable
@@ -165,9 +165,12 @@ it cannot be updated from here.
 update. The service refreshes the Package Center catalogue first: DSM reports
 the pending operation on the installed list only after that refresh.
 
-`update_package` compares the catalogue version with the installed one. Use
-`download_only` to fetch the spk without installing it. The optional
-`timeout` caps the download wait.
+`update_package` compares the catalogue version with the installed one and
+then asks Package Center to download and install the update in one call. It
+returns when the installed version changes or when `install_timeout`
+expires; with `install_timeout: 0` it returns as soon as the install starts.
+Use `download_only` to fetch the spk without installing it; the optional
+`timeout` caps that download wait.
 
 `download_dsm_update` only fetches the firmware. `install_dsm_update` runs
 the DSM basic status, feasibility and pre-check calls first, stops when one

@@ -174,68 +174,6 @@ def _installed_package(pkg, package_id: str) -> dict:
     return next((p for p in packages if p.get("id") == package_id), {})
 
 
-def _wait_for_package_install(
-    pkg, package_id: str, expected_version: str, task_id: str, timeout: int
-) -> dict:
-    """Blocking: wait for the installed version to change.
-
-    DSM runs the install asynchronously. The task status can stay
-    ``installing`` after the package is already upgraded, so the installed
-    version is the source of truth.
-    """
-    deadline = time.monotonic() + max(0, timeout)
-    started = time.monotonic()
-    saw_progress = False
-    last_status: dict = {}
-    while time.monotonic() <= deadline:
-        try:
-            package = _installed_package(pkg, package_id)
-        except Exception as exc:
-            return {
-                "installed": False,
-                "in_progress": True,
-                "error": str(exc),
-            }
-        if package.get("version") == expected_version:
-            return {
-                "installed": True,
-                "in_progress": False,
-                "installed_version": package.get("version"),
-                "status": (package.get("additional") or {}).get("status"),
-            }
-        try:
-            last_status = pkg.get_dowload_package_status(task_id)
-        except Exception:
-            last_status = {}
-        data = last_status.get("data") or {}
-        if data.get("installing") or data.get("status") in (
-            "upgrading",
-            "installing",
-        ):
-            saw_progress = True
-        if data.get("status") in ("failed", "error"):
-            return {
-                "installed": False,
-                "in_progress": False,
-                "error": data.get("status_description") or data.get("status"),
-                "status": data,
-            }
-        if not saw_progress and time.monotonic() - started > 30:
-            return {
-                "installed": False,
-                "in_progress": False,
-                "error": "DSM did not start the install.",
-                "status": data,
-            }
-        time.sleep(5)
-    return {
-        "installed": False,
-        "in_progress": True,
-        "error": f"Install did not finish within {timeout} seconds.",
-        "status": last_status.get("data") or {},
-    }
-
-
 def _check_dsm_update_sync(config: dict) -> dict:
     """Blocking: ask the DSM update server whether a new firmware exists."""
     response = _sysinfo_instance(config).upgrade_server_check()
@@ -605,7 +543,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
         return await hass.async_add_executor_job(_check_dsm_update_sync, config)
 
     async def update_package(call: ServiceCall):
-        """Download and install the latest version of an installed package."""
+        """Update an installed package through the Package Center quick call."""
         config = _get_nas_config(call, require_target=True)
         if not config:
             _LOGGER.error("No NAS config found")
@@ -627,7 +565,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
             install_timeout = 0
 
         def _prepare():
-            """Blocking: inspect the package and start the download."""
+            """Blocking: inspect the package and its catalogue entry."""
             pkg = _package_instance(config)
 
             installed = pkg.list_installed(additional=["available_operation"])
@@ -643,7 +581,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
                              "installed packages.",
                 }
 
-            # Refresh the catalogue, then pick the entry to download.
+            # Refresh the catalogue, then pick the entry to update from.
             catalog = pkg.list_installable()
             entries = (catalog.get("data") or {}).get("packages") or []
             entry = next((p for p in entries if p.get("id") == package_id), None)
@@ -664,29 +602,21 @@ async def async_register_services(hass: HomeAssistant) -> None:
                     "installed": False,
                 }
 
-            started = pkg.download_package(
-                entry.get("link"),
-                package_id,
-                entry.get("md5"),
-                str(entry.get("size")),
-            )
-            task_id = (started.get("data") or {}).get("taskid")
-            if not started.get("success", False) or not task_id:
-                return pkg, {
-                    "success": False,
-                    "package_id": package_id,
-                    "error": "DSM refused to start the download.",
-                    "details": started,
-                }
-
             return pkg, {
-                "started": True,
-                "task_id": task_id,
+                "ready": True,
                 "version": entry.get("version"),
                 "current_version": current.get("version"),
-                # The upgrade endpoint needs the same flags as a fresh install:
-                # force it, and only enforce the signature for Synology packages.
-                "check_codesign": entry.get("source") == "syno",
+                # Package Center runs download and install in one call unless
+                # the catalogue entry forbids the quick install.
+                "blqinst": (
+                    entry.get("qinst") is not False
+                    and entry.get("qupgrade") is not False
+                ),
+                "beta": bool(entry.get("beta")),
+                "is_syno": entry.get("source") == "syno",
+                "link": entry.get("link"),
+                "md5": entry.get("md5"),
+                "size": entry.get("size"),
             }
 
         try:
@@ -696,52 +626,74 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 package_id,
                 _package_error(package_id, exc, stage="prepare"),
             )
-        if not prepared.get("started"):
+        if not prepared.get("ready"):
             return _log_package_result(package_id, prepared)
 
-        task_id = prepared["task_id"]
         version = prepared["version"]
         current_version = prepared["current_version"]
-        check_codesign = prepared.get("check_codesign", False)
 
-        def _poll():
-            """Blocking: read the download status once."""
-            return pkg.get_dowload_package_status(task_id)
+        if download_only:
+            def _start_download():
+                """Blocking: start the download only."""
+                return pkg.download_package(
+                    prepared["link"],
+                    package_id,
+                    prepared["md5"],
+                    str(prepared["size"]),
+                )
 
-        deadline = time.monotonic() + timeout
-        status = {}
-        while time.monotonic() < deadline:
             try:
-                status = await hass.async_add_executor_job(_poll)
+                started = await hass.async_add_executor_job(_start_download)
             except Exception as exc:
                 return _log_package_result(
                     package_id,
-                    _package_error(
-                        package_id, exc, task_id=task_id, stage="poll"
-                    ),
+                    _package_error(package_id, exc, stage="download"),
                 )
-            data = status.get("data") or {}
-            if data.get("finished"):
-                break
-            if status.get("success") is False or data.get("success") is False:
+            task_id = (started.get("data") or {}).get("taskid")
+            if not started.get("success", False) or not task_id:
+                return _log_package_result(package_id, {
+                    "success": False,
+                    "package_id": package_id,
+                    "error": "DSM refused to start the download.",
+                    "details": started,
+                })
+
+            def _poll_download():
+                """Blocking: read the download status once."""
+                return pkg.get_dowload_package_status(task_id)
+
+            deadline = time.monotonic() + timeout
+            status = {}
+            while time.monotonic() < deadline:
+                try:
+                    status = await hass.async_add_executor_job(_poll_download)
+                except Exception as exc:
+                    return _log_package_result(
+                        package_id,
+                        _package_error(
+                            package_id, exc, task_id=task_id, stage="poll"
+                        ),
+                    )
+                data = status.get("data") or {}
+                if data.get("finished"):
+                    break
+                if status.get("success") is False or data.get("success") is False:
+                    return _log_package_result(package_id, {
+                        "success": False,
+                        "package_id": package_id,
+                        "task_id": task_id,
+                        "error": "DSM reported a download failure.",
+                        "details": status,
+                    })
+                await asyncio.sleep(2)
+            else:
                 return _log_package_result(package_id, {
                     "success": False,
                     "package_id": package_id,
                     "task_id": task_id,
-                    "error": "DSM reported a download failure.",
-                    "details": status,
+                    "error": f"Download did not finish within {timeout} seconds.",
+                    "progress": (status.get("data") or {}).get("progress"),
                 })
-            await asyncio.sleep(2)
-        else:
-            return _log_package_result(package_id, {
-                "success": False,
-                "package_id": package_id,
-                "task_id": task_id,
-                "error": f"Download did not finish within {timeout} seconds.",
-                "progress": (status.get("data") or {}).get("progress"),
-            })
-
-        if download_only:
             return _log_package_result(package_id, {
                 "success": True,
                 "package_id": package_id,
@@ -751,132 +703,149 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 "installed": False,
             })
 
-        def _finish():
-            """Blocking: verify the download and start the install."""
-            try:
-                check = pkg.check_installation_from_download(task_id)
-            except Exception as exc:
-                return _package_error(
-                    package_id, exc, task_id=task_id, stage="check"
-                )
+        def _start_install():
+            """Blocking: read the volume and start download plus install."""
+            check = pkg.check_installation(package_id)
+            check_data = check.get("data") or {}
             if not check.get("success", False):
                 return {
-                    "success": False,
-                    "package_id": package_id,
-                    "task_id": task_id,
-                    "stage": "check",
-                    "error": "The downloaded file could not be verified.",
+                    "error": "DSM refused the installation check.",
                     "details": check,
                 }
-            def _wait() -> dict:
-                if install_timeout <= 0:
-                    return {"installed": False, "in_progress": True}
-                return _wait_for_package_install(
-                    pkg, package_id, version, task_id, install_timeout
-                )
-
-            def _result(
-                installed: bool,
-                in_progress: bool,
-                installed_version: str | None,
-                error: str | None = None,
-                details=None,
-            ) -> dict:
+            if check_data.get("is_occupied"):
                 return {
-                    "success": installed or in_progress,
-                    "package_id": package_id,
-                    "version": version,
-                    "previous_version": current_version,
-                    "installed_version": installed_version,
-                    "task_id": task_id,
-                    "stage": "upgrade",
-                    "downloaded": True,
-                    "installed": installed,
-                    "in_progress": in_progress,
-                    "error": error,
-                    "details": details,
+                    "error": "Another package operation is running on the NAS.",
+                    "details": check,
                 }
-
-            try:
-                upgrade = pkg.upgrade_package(
-                    task_id, check_codesign=check_codesign, force=True
-                )
-            except Exception as exc:
-                # A busy error is reported when the upgrade endpoint is already
-                # working on the install. The install can still be running, so
-                # check the installed version before returning the error.
-                wait = _wait()
-                if wait.get("installed"):
-                    return _result(
-                        True,
-                        False,
-                        wait.get("installed_version"),
-                        details=wait.get("status"),
-                    )
-                if wait.get("in_progress"):
-                    return _result(
-                        False,
-                        True,
-                        current_version,
-                        error=wait.get("error") or str(exc),
-                        details=wait.get("status"),
-                    )
-                return _package_error(
-                    package_id,
-                    exc,
-                    task_id=task_id,
-                    stage="upgrade",
-                    details=wait.get("status"),
-                )
-
-            if not upgrade.get("success", False):
-                wait = _wait()
-                if wait.get("installed"):
-                    return _result(
-                        True,
-                        False,
-                        wait.get("installed_version"),
-                        details=upgrade,
-                    )
-                if wait.get("in_progress"):
-                    return _result(
-                        False,
-                        True,
-                        current_version,
-                        error=wait.get("error"),
-                        details=upgrade,
-                    )
-                return _result(
-                    False,
-                    False,
-                    current_version,
-                    error="DSM refused the package upgrade.",
-                    details=upgrade,
-                )
-
-            wait = _wait()
-            if wait.get("installed"):
-                return _result(
-                    True,
-                    False,
-                    wait.get("installed_version"),
-                    details=upgrade,
-                )
-            return _result(
-                False,
-                bool(wait.get("in_progress")),
-                current_version,
-                error=wait.get("error"),
-                details=upgrade,
+            volume_path = check_data.get("volume_path")
+            if not volume_path:
+                return {
+                    "error": "DSM returned no installation volume.",
+                    "details": check,
+                }
+            started = pkg.upgrade_package_quick(
+                package_id,
+                volume_path,
+                blqinst=prepared["blqinst"],
+                installrunpackage=True,
+                beta=prepared["beta"],
+                is_syno=prepared["is_syno"],
             )
+            task_id = (started.get("data") or {}).get("taskid")
+            if not started.get("success", False) or not task_id:
+                return {
+                    "error": "DSM refused the package upgrade.",
+                    "details": started,
+                }
+            return {"task_id": task_id, "details": started}
 
         try:
-            result = await hass.async_add_executor_job(_finish)
+            started = await hass.async_add_executor_job(_start_install)
         except Exception as exc:
             return _log_package_result(
                 package_id,
-                _package_error(package_id, exc, task_id=task_id, stage="finish"),
+                _package_error(package_id, exc, stage="upgrade"),
             )
+        task_id = started.get("task_id")
+        if not task_id:
+            return _log_package_result(package_id, {
+                "success": False,
+                "package_id": package_id,
+                "version": version,
+                "previous_version": current_version,
+                "stage": "upgrade",
+                "error": started.get("error"),
+                "details": started.get("details"),
+            })
+
+        def _poll_install():
+            """Blocking: read the installed version and the task once."""
+            package = _installed_package(pkg, package_id)
+            try:
+                status = pkg.get_dowload_package_status(task_id)
+            except Exception:
+                status = {}
+            return package, status
+
+        # The install runs on the NAS: poll the installed version in short
+        # executor jobs instead of holding one thread for the whole timeout.
+        wait: dict = {}
+        if install_timeout <= 0:
+            wait = {"installed": False, "in_progress": True}
+        else:
+            deadline = time.monotonic() + install_timeout
+            started_at = time.monotonic()
+            saw_progress = False
+            last_status: dict = {}
+            while time.monotonic() <= deadline:
+                try:
+                    package, last_status = await hass.async_add_executor_job(
+                        _poll_install
+                    )
+                except Exception as exc:
+                    wait = {
+                        "installed": False,
+                        "in_progress": True,
+                        "error": str(exc),
+                    }
+                    break
+                if package.get("version") == version:
+                    wait = {
+                        "installed": True,
+                        "in_progress": False,
+                        "installed_version": package.get("version"),
+                        "status": (package.get("additional") or {}).get("status"),
+                    }
+                    break
+                data = last_status.get("data") or {}
+                if data.get("installing") or data.get("status") in (
+                    "upgrading",
+                    "installing",
+                ):
+                    saw_progress = True
+                if data.get("status") in ("failed", "error"):
+                    wait = {
+                        "installed": False,
+                        "in_progress": False,
+                        "error": data.get("status_description") or data.get("status"),
+                        "status": data,
+                    }
+                    break
+                if not saw_progress and time.monotonic() - started_at > 30:
+                    wait = {
+                        "installed": False,
+                        "in_progress": False,
+                        "error": "DSM did not start the install.",
+                        "status": data,
+                    }
+                    break
+                await asyncio.sleep(5)
+            else:
+                wait = {
+                    "installed": False,
+                    "in_progress": True,
+                    "error": f"Install did not finish within {install_timeout} seconds.",
+                    "status": last_status.get("data") or {},
+                }
+
+        installed = bool(wait.get("installed"))
+        in_progress = bool(wait.get("in_progress"))
+        result = {
+            "success": installed or in_progress,
+            "package_id": package_id,
+            "version": version,
+            "previous_version": current_version,
+            "installed_version": (
+                wait.get("installed_version") if installed else current_version
+            ),
+            "task_id": task_id,
+            "stage": "upgrade",
+            "downloaded": True,
+            "installed": installed,
+            "in_progress": in_progress,
+            "error": wait.get("error"),
+            "details": started.get("details"),
+        }
         return _log_package_result(package_id, result)
 
     async def download_dsm_update(call: ServiceCall):

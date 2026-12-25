@@ -18,17 +18,54 @@ def load_services():
     root = Path(__file__).resolve().parents[1] / "custom_components/synology_pro"
     package = ModuleType("catalogue_test")
     package.__path__ = [str(root)]
+    homeassistant = ModuleType("homeassistant")
+    const = ModuleType("homeassistant.const")
+    const.ATTR_AREA_ID = "area_id"
+    const.ATTR_DEVICE_ID = "device_id"
+    const.ATTR_ENTITY_ID = "entity_id"
     core = ModuleType("homeassistant.core")
     core.HomeAssistant = core.ServiceCall = object
+    exceptions = ModuleType("homeassistant.exceptions")
+    exceptions.HomeAssistantError = type("HomeAssistantError", (Exception,), {})
+    exceptions.ServiceValidationError = type(
+        "ServiceValidationError", (Exception,), {}
+    )
+    helpers = ModuleType("homeassistant.helpers")
     service = ModuleType("homeassistant.helpers.service")
-    service.SupportsResponse = object
+
+    class SupportsResponse:
+        NONE = "none"
+        OPTIONAL = "optional"
+        ONLY = "only"
+
+    service.SupportsResponse = SupportsResponse
     coordinator = ModuleType("homeassistant.helpers.update_coordinator")
     coordinator.DataUpdateCoordinator = object
+    device_registry = ModuleType("homeassistant.helpers.device_registry")
+    entity_registry = ModuleType("homeassistant.helpers.entity_registry")
+    device_registry.async_get = lambda hass: SimpleNamespace(
+        async_get=lambda device_id: None, devices=[]
+    )
+    entity_registry.async_get = lambda hass: SimpleNamespace(
+        async_get=lambda entity_id: None
+    )
+    helpers.service = service
+    helpers.update_coordinator = coordinator
+    helpers.device_registry = device_registry
+    helpers.entity_registry = entity_registry
+    homeassistant.const = const
+    homeassistant.core = core
+    homeassistant.exceptions = exceptions
+    homeassistant.helpers = helpers
     with patch.dict(sys.modules, {
         "catalogue_test": package,
-        "homeassistant": ModuleType("homeassistant"),
+        "homeassistant": homeassistant,
+        "homeassistant.const": const,
         "homeassistant.core": core,
-        "homeassistant.helpers": ModuleType("homeassistant.helpers"),
+        "homeassistant.exceptions": exceptions,
+        "homeassistant.helpers": helpers,
+        "homeassistant.helpers.device_registry": device_registry,
+        "homeassistant.helpers.entity_registry": entity_registry,
         "homeassistant.helpers.service": service,
         "homeassistant.helpers.update_coordinator": coordinator,
     }):
