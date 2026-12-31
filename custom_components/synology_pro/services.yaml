@@ -71,7 +71,7 @@ restart_container:
 
 update_container:
   name: Update Container
-  description: Pull the latest image and recreate a Docker container.
+  description: Pull the latest image of a Docker container and recreate it with the same settings.
   fields:
     device_id:
       name: NAS

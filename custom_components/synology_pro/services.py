@@ -112,6 +112,39 @@ def _core_upgrade_instance(config: dict):
     ))
 
 
+def _docker_instance(config: dict):
+    """Instantiate Docker for the given NAS config."""
+    from synology_api.docker_api import Docker
+
+    return Docker(
+        config["host"], config["port"],
+        config["username"], config["password"],
+        secure=config.get("use_ssl", True),
+        cert_verify=config.get("verify_ssl", False),
+        dsm_version=config.get("dsm_version", 7),
+    )
+
+
+#: Seconds update_container waits for the image pull to finish.
+_CONTAINER_PULL_TIMEOUT = 300
+
+
+def _parse_image_reference(image: str) -> tuple[str, str] | None:
+    """Split a container image into repository and tag.
+
+    Returns None when the container runs a local image, which has no
+    registry copy to pull: DSM reports it as a bare ``sha256:`` id.
+    """
+    if not image or image.startswith("sha256:"):
+        return None
+    if ":" not in image.rsplit("/", 1)[-1]:
+        return image, "latest"
+    repository, tag = image.rsplit(":", 1)
+    if not repository:
+        return None
+    return repository, tag or "latest"
+
+
 def _pending_operation(package: dict):
     """Return the DSM pending operation of a package, if any."""
     additional = package.get("additional") or {}
@@ -464,39 +497,78 @@ async def async_register_services(hass: HomeAssistant) -> None:
         _LOGGER.info("Container restarted: %s", container_id)
 
     async def update_container(call: ServiceCall):
-        """Pull latest image and recreate a container."""
+        """Pull the latest image of a container and recreate it."""
         config = _get_nas_config(call, require_target=True)
         if not config:
             _LOGGER.error("No NAS config found")
             return
 
-        container_id = call.data.get(ATTR_CONTAINER_ID)
+        container_name = call.data.get(ATTR_CONTAINER_ID)
 
-        def _run():
-            from synology_api.docker_api import Docker
-
-            docker = Docker(
-                config["host"], config["port"],
-                config["username"], config["password"],
-                secure=config.get("use_ssl", True),
-                cert_verify=config.get("verify_ssl", False),
-                dsm_version=config.get("dsm_version", 7),
+        def _find():
+            """Return the Docker client and the container entry."""
+            docker = _docker_instance(config)
+            result = docker.containers()
+            data = result.get("data") if isinstance(result, dict) else {}
+            containers = (data or {}).get("containers") or []
+            container = next(
+                (c for c in containers
+                 if container_name in (c.get("name"), c.get("id"))),
+                None,
             )
-            # Get container info to find the image
-            containers = docker.get_all_containers()
-            for c in containers:
-                if c.get("id") == container_id:
-                    image = c.get("image", "")
-                    docker.pull_image(image)
-                    docker.stop_container(container_id)
-                    # In a full implementation, you'd capture and reapply settings
-                    docker.start_container(container_id)
-                    return image
-            return None
+            return docker, container
 
-        image = await _run_guarded("Update container", _run)
-        if image is not None:
-            _LOGGER.info("Container updated: %s", container_id)
+        docker, container = await _run_guarded("Update container", _find)
+        if container is None:
+            raise ServiceValidationError(
+                f"Container '{container_name}' was not found on the NAS."
+            )
+        name = container.get("name") or container_name
+        image = container.get("Image") or ""
+        parsed = _parse_image_reference(image)
+        if parsed is None:
+            raise ServiceValidationError(
+                f"Container '{name}' runs {image or 'an image without a name'},"
+                " which has no registry copy to pull."
+            )
+        repository, tag = parsed
+
+        def _start_pull():
+            """Start the pull and return its task id."""
+            result = docker.pull_image(repository, tag)
+            data = result.get("data") if isinstance(result, dict) else {}
+            return (data or {}).get("task_id")
+
+        task_id = await _run_guarded("Update container", _start_pull)
+        if not task_id:
+            raise HomeAssistantError(f"The NAS did not start a pull for {image}.")
+
+        def _pull_finished():
+            """Report whether the pull task has finished."""
+            result = docker.pull_image_status(task_id)
+            data = result.get("data") if isinstance(result, dict) else {}
+            return bool((data or {}).get("finished"))
+
+        deadline = time.monotonic() + _CONTAINER_PULL_TIMEOUT
+        while not await _run_guarded("Update container", _pull_finished):
+            if time.monotonic() >= deadline:
+                raise HomeAssistantError(
+                    f"Pulling {image} did not finish within "
+                    f"{_CONTAINER_PULL_TIMEOUT} seconds."
+                )
+            await asyncio.sleep(1)
+
+        def _recreate():
+            """Reset the container and start it on the pulled image."""
+            # A delete that keeps the profile stops the container, and the
+            # next start rebuilds it from that profile and the image on the
+            # NAS. This is the Reset action of Container Manager.
+            docker.delete_container(name, force=True, preserve_profile=True)
+            docker.start_container(name)
+
+        await _run_guarded("Update container", _recreate)
+        _LOGGER.info("Container updated: %s (%s)", name, image)
+        return {"success": True, "container": name, "image": image}
 
     async def run_security_scan(call: ServiceCall):
         """Run a Security Advisor scan."""
@@ -1309,7 +1381,10 @@ async def async_register_services(hass: HomeAssistant) -> None:
     hass.services.async_register(DOMAIN, SERVICE_CREATE_SNAPSHOT, create_snapshot)
     hass.services.async_register(DOMAIN, SERVICE_DELETE_SNAPSHOT, delete_snapshot)
     hass.services.async_register(DOMAIN, SERVICE_RESTART_CONTAINER, restart_container)
-    hass.services.async_register(DOMAIN, SERVICE_UPDATE_CONTAINER, update_container)
+    hass.services.async_register(
+        DOMAIN, SERVICE_UPDATE_CONTAINER, update_container,
+        supports_response=SupportsResponse.OPTIONAL,
+    )
     hass.services.async_register(DOMAIN, SERVICE_RUN_SECURITY_SCAN, run_security_scan)
     hass.services.async_register(
         DOMAIN, SERVICE_CREATE_VM_SNAPSHOT, create_vm_snapshot,

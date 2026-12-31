@@ -78,6 +78,16 @@ data:
 The field is `device_id`, the same attribute Home Assistant uses for service
 targets, so a YAML call written with `target: device_id: ...` keeps working.
 
+### Container updates
+
+`synology_pro.update_container` takes the container name in `container_id`,
+pulls its image again and then recreates the container with the same ports,
+volumes and environment. The container is stopped while this happens. A
+container built from a local image has no registry copy to pull and is
+refused. It works through `containers`, `pull_image`, `pull_image_status`,
+`delete_container` and `start_container` of the 2027.1.0 library; with an
+older library the call fails before touching the container.
+
 ### VM Snapshots (Virtual Machine Manager)
 
 These services snapshot and roll back virtual machines running on your NAS
